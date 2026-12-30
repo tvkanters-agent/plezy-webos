@@ -587,3 +587,43 @@ test('Simkl ignores stale in-flight personal ratings on account replacement',asy
     assert.equal(reads,3,'a new account cannot inherit another account snapshot');
   }finally{restore();}
 });
+
+test('Simkl preserves saved stops and backs off on ambiguous refresh failures',async t=>{
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  const original=saved({expiresAt:0,pendingStops:[{id:'pending',body:{...scrobblePayload(movie),progress:90}}]});
+  let session=original, calls=0;
+  const replies=[respond({error:'invalid_request'},400),respond({},401),
+    new Response('<html>Forbidden</html>',{status:403}),respond({error:'invalid_grant'},503)];
+  const restore=mock(async()=>replies[calls++] || respond(token('simkl_at_new')));
+  try {
+    const tracker=new SimklTracker(()=>session,next=>{session=next;});
+    for (const [i,status] of [400,401,403,503].entries()) {
+      await assert.rejects(tracker.refresh(),new RegExp('HTTP '+status));
+      assert.equal(session,original);
+      now+=5000*2**i-1;
+      await assert.rejects(tracker.refresh(),/on hold/);
+      assert.equal(calls,i+1);
+      now++;
+    }
+    await tracker.refresh();
+    assert.equal(session.accessToken,'simkl_at_new');
+    assert.deepEqual(session.pendingStops,original.pendingStops);
+  } finally {restore();}
+});
+
+test('Simkl refresh backoff does not carry over to another account',async()=>{
+  let session=saved(), calls=0;
+  const restore=mock(async()=>{
+    if (!calls++) throw new Error('offline');
+    return respond(token('simkl_at_relinked'));
+  });
+  try {
+    const tracker=new SimklTracker(()=>session,next=>{session=next;});
+    await assert.rejects(tracker.refresh(),/unreachable/);
+    tracker.reset();
+    session=saved({accessToken:'simkl_at_other'});
+    await tracker.refresh();
+    assert.equal(session.accessToken,'simkl_at_relinked');
+  } finally {restore();}
+});

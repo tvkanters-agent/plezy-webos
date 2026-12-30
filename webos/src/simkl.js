@@ -188,6 +188,7 @@ export class SimklTracker {
     this.onError = onError;
     this.queue = Promise.resolve();
     this.refreshTask = null;
+    this.refreshDelay = this.refreshRetryAt = 0;
     this.lastWrite = 0;
     this.holdUntil = Number(this.getSession()?.retryNotBefore) || 0;
     this.epoch = 0;
@@ -215,6 +216,7 @@ export class SimklTracker {
     // Pending writes from a disconnected account must never be sent using
     // credentials for a different account linked on the same TV.
     ++this.epoch;
+    this.refreshDelay = this.refreshRetryAt = 0;
     this.holdUntil = 0; this.lastWrite = 0;
     this.invalidatePersonalRatings();
     this.personalRatingToken = null;
@@ -479,25 +481,39 @@ export class SimklTracker {
   }
   async refresh() {
     if (!this.refreshTask) {
+      if (Date.now() < this.refreshRetryAt)
+        throw new Error('Simkl token refresh is on hold. Try again later.');
+      const epoch = this.epoch;
       this.refreshTask = (async () => {
-        const existing = this.getSession(), epoch = this.epoch;
+        const existing = this.getSession();
         if (!validSession(existing)) throw new Error('Connect Simkl to continue tracking.');
         const res = await send('/oauth2/token', {form: {grant_type: 'refresh_token',
           client_id: SIMKL_CLIENT_ID, refresh_token: existing.refreshToken}});
         if (this.epoch !== epoch) throw new Error('Simkl account changed during token refresh.');
         if (res.status !== 200) {
-          if ([400, 401, 403].includes(res.status)) this.setSession(null);
+          // A gateway can also return 400/401/403. Keep saved stops unless
+          // the OAuth server explicitly rejects this grant.
+          if ([400, 401, 403].includes(res.status) && res.data?.error === 'invalid_grant')
+            this.setSession(null);
           throw new Error('Simkl token refresh failed (HTTP ' + res.status + ').');
         }
         const session = parseSession(res.data, existing);
         session.pendingStops = this.pendingStops();
         session.retryNotBefore = this.holdUntil;
         this.setSession(session);
+        this.refreshDelay = this.refreshRetryAt = 0;
         // An ordinary token refresh keeps the same account's snapshots.
         if (this.personalRatingToken === existing.accessToken)
           this.personalRatingToken = session.accessToken;
         return session;
-      })().finally(() => { this.refreshTask = null; });
+      })().catch(error => {
+        // Retry on the next request, without a timer running during playback.
+        if (epoch === this.epoch && validSession(this.getSession())) {
+          this.refreshDelay = Math.min(300000, this.refreshDelay * 2 || 5000);
+          this.refreshRetryAt = Date.now() + this.refreshDelay;
+        }
+        throw error;
+      }).finally(() => { this.refreshTask = null; });
     }
     return this.refreshTask;
   }
